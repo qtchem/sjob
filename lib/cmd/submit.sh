@@ -10,9 +10,10 @@ EOF
 }
 
 # Rename orca.molden.input -> <name>.molden.input for every case of the batch
-# and write "<case dir>\t<molden basename>" lines to $2. Idempotent.
+# and write "<case dir>\t<molden basename>" lines to $2. Safe to run again:
+# a case already renamed on an earlier attempt is just skipped.
 submit_prepare_cases() {
-    local bf="$1" list="$2" src dest dir name old new
+    local bf="$1" list="$2" src dest dir name old new   # $1 = batch file path, $2 = path to write the "<case dir>\t<molden basename>" lines to
     : >"$list"
     while IFS=$'\t' read -r src dest; do
         dir=$(dest_to_case_dir "$dest")
@@ -30,7 +31,7 @@ submit_prepare_cases() {
 }
 
 submit_batch() {
-    local bf="$1" force="$2" throttle="$3" name list
+    local bf="$1" force="$2" throttle="$3" name list   # $1 = batch file, $2 = force flag (0/1), $3 = throttle flag (0/1), all from the caller
     name=$(batch_name "$bf")
     if stage_done "$name" submitted; then info "[$name] already submitted"; return 0; fi
     if ((!force)) && ! stage_done "$name" processed; then
@@ -56,14 +57,14 @@ submit_check_backend() {
 cmd_submit() {
     SEL_FILES=(); SEL_ALL=0
     local force=0 throttle=1 used bf
-    while (($#)); do
-        case "$1" in
+    while (($#)); do                            # $# = args still unread
+        case "$1" in                            # $1 = next arg to check
             --force) force=1; shift ;;
             --no-throttle) throttle=0; shift ;;
             -h|--help) submit_usage; return 0 ;;
-            *) sel_opt "$@"; used=$?
+            *) sel_opt "$@"; used=$?             # "$@" = everything from $1 onward; sel_opt handles --all/--batch and reports how many args it used
                ((used)) || { submit_usage; die "unknown option: $1"; }
-               shift "$used" ;;
+               shift "$used" ;;                  # drop however many args sel_opt just consumed
         esac
     done
     select_batches

@@ -1,17 +1,20 @@
 # report.sh -- summary of everything collected so far (reads status/*.tsv).
 
 cmd_report() {
-    case "${1:-}" in -h|--help)
+    case "${1:-}" in -h|--help)   # $1 = the one argument "sjob report" was given, if any (this command takes no other arguments)
         echo "Usage: sjob report   (counts by state, failure reason, dataset)" >&2; return 0 ;;
     esac
     shopt -s nullglob
     local -a files=("$STATUS_DIR"/*.tsv)
     shopt -u nullglob
     ((${#files[@]})) || die "no status files in $STATUS_DIR (run 'sjob collect --apply' first)"
+    # Below, inside the awk '...' program, $1/$2/$3 are awk's OWN per-line
+    # fields (column 1/2/3 of each status line), not this script's arguments
+    # -- see the longer note on this in lib/cmd/collect.sh.
     cat "${files[@]}" | awk -F'\t' '
         /^#/ || NF < 3 { next }
         {
-            n++; split($1, p, "/"); ds = p[1]
+            n++; split($1, p, "/"); ds = p[1]     # ds = dataset name: the text before the first "/" in the case path
             st[$2]++; ds_st[ds SUBSEP $2]++; dss[ds] = 1
             if ($2 == "FAILED") rs[$3]++
         }

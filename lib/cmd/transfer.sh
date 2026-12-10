@@ -16,7 +16,7 @@ EOF
 # transfer_start BATCH_FILE -- idempotent: no-op if already transferred or a
 # usable task already exists. Prints nothing; the task id lands in the state dir.
 transfer_start() {
-    local bf="$1" name task_file listing src dest status
+    local bf="$1" name task_file listing src dest status   # $1 = BATCH_FILE, the batch file path named in the function's own header comment above
     name=$(batch_name "$bf")
     task_file="$STATE_DIR/$name/transfer_task"
     if stage_done "$name" transferred; then return 0; fi
@@ -34,12 +34,14 @@ transfer_start() {
     while IFS=$'\t' read -r src dest; do
         validate_src "$src"
         dest_rel "$dest" >/dev/null          # also checks it is inside DEST_ROOT
-        printf '%s %s --recursive\n' "$src" "$dest" >>"$listing"
+        printf '%s %s --recursive\n' "$src" "$dest" >>"$listing"   # --recursive per line, not as a --batch option
     done < <(batch_cases "$bf")
     [[ -s $listing ]] || { rm -f "$listing"; info "[$name] nothing to transfer"; return 0; }
 
     info "[$name] submitting Globus transfer..."
     local task_id
+    # --include/--exclude filters to just the *gbw* files; --jmespath/--format
+    # unix trims Globus's JSON reply down to the bare task id string.
     task_id=$(globus transfer "$SOURCE_ENDPOINT:" "$DEST_ENDPOINT:" \
                   --include "*gbw*" --exclude "*" --batch "$listing" \
                   --label "sjob $name" --jmespath task_id --format unix)
@@ -52,7 +54,7 @@ transfer_start() {
 
 # transfer_finish BATCH_FILE -- wait for the batch's task, verify, mark done.
 transfer_finish() {
-    local bf="$1" name task_file task_id status
+    local bf="$1" name task_file task_id status   # $1 = BATCH_FILE, same batch file path as transfer_start got
     name=$(batch_name "$bf")
     task_file="$STATE_DIR/$name/transfer_task"
     if stage_done "$name" transferred; then return 0; fi
@@ -73,13 +75,13 @@ transfer_finish() {
 cmd_transfer() {
     SEL_FILES=(); SEL_ALL=0
     local nowait=0 used bf
-    while (($#)); do
-        case "$1" in
+    while (($#)); do                            # $# = args still unread
+        case "$1" in                            # $1 = next arg to check
             --no-wait) nowait=1; shift ;;
             -h|--help) transfer_usage; return 0 ;;
-            *) sel_opt "$@"; used=$?
+            *) sel_opt "$@"; used=$?             # "$@" = everything from $1 onward; sel_opt handles --all/--batch and reports how many args it used
                ((used)) || { transfer_usage; die "unknown option: $1"; }
-               shift "$used" ;;
+               shift "$used" ;;                  # drop however many args sel_opt just consumed
         esac
     done
     select_batches

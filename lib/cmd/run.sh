@@ -26,16 +26,16 @@ run_collect_candidates() {
 cmd_run() {
     SEL_FILES=(); SEL_ALL=0
     local max=0 do_collect=0 pipeline=1 dry=0 used bf name i n count=0
-    while (($#)); do
-        case "$1" in
-            --max-batches) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--max-batches needs a positive number"; max="$2"; shift 2 ;;
+    while (($#)); do                            # $# = args still unread
+        case "$1" in                            # $1 = next arg to check
+            --max-batches) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--max-batches needs a positive number"; max="$2"; shift 2 ;;   # $2 = the number after --max-batches
             --collect) do_collect=1; shift ;;
             --no-pipeline) pipeline=0; shift ;;
             --dry-run) dry=1; shift ;;
             -h|--help) run_usage; return 0 ;;
-            *) sel_opt "$@"; used=$?
+            *) sel_opt "$@"; used=$?             # "$@" = everything from $1 onward; sel_opt handles --all/--batch and reports how many args it used
                ((used)) || { run_usage; die "unknown option: $1"; }
-               shift "$used" ;;
+               shift "$used" ;;                  # drop however many args sel_opt just consumed
         esac
     done
     ((${#SEL_FILES[@]} == 0)) && SEL_ALL=1
@@ -77,7 +77,7 @@ cmd_run() {
             local -a cand=(); local line
             while IFS= read -r line; do [[ -n $line ]] && cand+=("$line"); done < <(run_collect_candidates)
             if ((${#cand[@]})); then
-                COLLECT_APPLY=1
+                COLLECT_APPLY=1   # read by collect_run_batches/collect_process_batch; 1 means "really archive+delete"
                 collect_run_batches "${cand[@]}" || warn "collect reported problems (continuing)"
             fi
         fi

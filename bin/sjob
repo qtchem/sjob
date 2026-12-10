@@ -3,16 +3,19 @@
 #   sjob --help
 set -uo pipefail
 
+# Follow the symlink install.sh made (bin/sjob -> real repo), then go find
+# the repo root, so SJOB_HOME is right no matter where sjob was installed.
 SJOB_HOME="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 SJ_BIN="$SJOB_HOME/bin/sjob"
 export SJOB_HOME SJ_BIN
 
+# Load low-level helpers first: logging/locking, then config, then batch-file reading.
 # shellcheck source=../lib/core.sh
 source "$SJOB_HOME/lib/core.sh"
 source "$SJOB_HOME/lib/config.sh"
 source "$SJOB_HOME/lib/batch.sh"
 
-COMMANDS="batches transfer process submit collect report run status"
+COMMANDS="batches transfer process submit collect report run status"   # the words sjob accepts as the first argument
 
 usage() {
     cat >&2 <<EOF
@@ -38,25 +41,29 @@ EOF
 
 SJ_VERBOSE=0
 SJ_CONFIG_FILE="${SJ_CONFIG_FILE:-}"
-while (($#)); do
-    case "$1" in
-        --config)  [[ $# -ge 2 ]] || die "--config needs a file"; SJ_CONFIG_FILE="$2"; shift 2 ;;
-        -v|--verbose) SJ_VERBOSE=1; shift ;;
+# Flags that come BEFORE the command (e.g. `sjob -v run ...`). Right now "$@"
+# is everything typed after "sjob": global flags, the command word, and that
+# command's own arguments, all still lumped together. $1 is always "whichever
+# word we haven't looked at yet"; shift drops word(s) off the front of "$@".
+while (($#)); do                 # $# = how many words are still unlooked-at
+    case "$1" in                 # $1 = the next word to check
+        --config)  [[ $# -ge 2 ]] || die "--config needs a file"; SJ_CONFIG_FILE="$2"; shift 2 ;;   # $2 = the path right after --config; shift 2 drops both words
+        -v|--verbose) SJ_VERBOSE=1; shift ;;   # shift (no number) drops just $1, i.e. "-v"
         -h|--help) sj_load_config "$SJ_CONFIG_FILE"; usage; exit 0 ;;
         --version) echo "sjob $SJ_VERSION"; exit 0 ;;
-        *) break ;;
+        *) break ;;   # $1 is not a global flag -> it must be the command name; stop here and leave it in place
     esac
 done
 export SJ_VERBOSE SJ_CONFIG_FILE
 
-(($#)) || { usage; exit 2; }
-cmd="$1"; shift
+(($#)) || { usage; exit 2; }   # $# is 0 only if nothing at all was typed after "sjob"
+cmd="$1"; shift   # $1 = the command word itself (e.g. "run"); after this shift, "$@" is just that command's own arguments
 
 sj_load_config "$SJ_CONFIG_FILE"
 
 # `sjob <command> -h`: say which config files are in use, then let the command
 # print its own help (appended after the help text).
-for a in "$@"; do
+for a in "$@"; do   # "$@" here = the command's own arguments only (cmd was already shifted off above)
     if [[ $a == -h || $a == --help ]]; then
         trap sj_config_note EXIT
         break
@@ -64,16 +71,20 @@ for a in "$@"; do
 done
 
 # Internal: `sjob _worker <cmdfile> <function> args...` runs one worker
-# function from lib/cmd/<cmdfile>.sh (used by xargs -P; replaces `export -f`).
+# function from lib/cmd/<cmdfile>.sh. Why this exists: `xargs -P` below starts
+# brand-new processes that don't know about any bash function we've defined,
+# so instead of trying to hand them our functions directly, each worker just
+# re-runs this very script, which loads the one function it needs and calls it.
 if [[ $cmd == _worker ]]; then
-    (($# >= 2)) || die "_worker needs <cmdfile> <function>"
+    (($# >= 2)) || die "_worker needs <cmdfile> <function>"   # cmd was "_worker", so "$@" here starts right after it: $1=cmdfile, $2=function, $3.. = that function's own arguments
     # shellcheck disable=SC1090
-    source "$SJOB_HOME/lib/cmd/$1.sh"
-    fn="$2"; shift 2
-    "$fn" "$@"
+    source "$SJOB_HOME/lib/cmd/$1.sh"   # $1 = cmdfile, e.g. "process" -> loads lib/cmd/process.sh
+    fn="$2"; shift 2   # $2 = function name, e.g. "process_case"; shift 2 drops cmdfile and function, leaving just that function's arguments in "$@"
+    "$fn" "$@"         # e.g. calls process_case with the case directories xargs handed to this worker
     exit $?
 fi
 
+# Spaces on both sides so "run" can't accidentally match inside another command's name.
 case " $COMMANDS " in
     *" $cmd "*) ;;
     *) usage; die "unknown command: $cmd" ;;
@@ -88,5 +99,8 @@ done
 source "$SJOB_HOME/lib/backend/sbatch.sh"
 source "$SJOB_HOME/lib/backend/farm.sh"
 
+# The actual dispatch: cmd="run" -> calls the function cmd_run, passing it
+# "$@" (the command's own remaining arguments, e.g. "--all") -- the same as
+# if you had typed `cmd_run --all` directly.
 "cmd_$cmd" "$@"
 exit $?

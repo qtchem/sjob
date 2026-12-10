@@ -57,14 +57,18 @@ sj_set_defaults() {
 
 # sj_load_config [EXPLICIT_FILE]
 sj_load_config() {
-    local explicit="${1:-}" v f tmp
+    local explicit="${1:-}" v f tmp   # $1 = the optional EXPLICIT_FILE from --config FILE, if any was given
     local snapped=""    # names of variables set in the environment (bash 3.2: no associative arrays)
+    # Before loading any config file, remember which SJ_VARS the environment
+    # already set (e.g. `NPROC=4 sjob ...`), so they can win again at the end.
     for v in "${SJ_VARS[@]}"; do
-        if [[ -n "${!v+x}" ]]; then printf -v "__sj_env_$v" '%s' "${!v}"; snapped+=" $v"; fi
+        if [[ -n "${!v+x}" ]]; then printf -v "__sj_env_$v" '%s' "${!v}"; snapped+=" $v"; fi   # ${!v+x} = "is $v set at all?"
     done
 
     sj_set_defaults
     SJ_CONFIG_LOADED=()
+    # The 3 files checked below, in order: system-wide, per-user, then the
+    # directory sjob is run from. Each one found is sourced, so later = wins.
     SJ_CONFIG_SEARCHED=(/etc/sjob.conf "${XDG_CONFIG_HOME:-$HOME/.config}/sjob/conf" "$PWD/sjob.conf")
     for f in "${SJ_CONFIG_SEARCHED[@]}"; do
         if [[ -f $f ]]; then
@@ -78,7 +82,7 @@ sj_load_config() {
         source "$explicit"; SJ_CONFIG_LOADED+=("$explicit")
     fi
 
-    for v in $snapped; do tmp="__sj_env_$v"; printf -v "$v" '%s' "${!tmp}"; done
+    for v in $snapped; do tmp="__sj_env_$v"; printf -v "$v" '%s' "${!tmp}"; done   # restore the stashed env values, overriding the config files
     [[ -n $CASE_ROOT ]] || CASE_ROOT="$DEST_ROOT"
     DEST_ROOT="${DEST_ROOT%/}"
     CASE_ROOT="${CASE_ROOT%/}"

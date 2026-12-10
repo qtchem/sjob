@@ -15,15 +15,17 @@ EOF
 
 cmd_batches() {
     local list="" size="" out="$BATCH_DIR" start="" force=0
-    while (($#)); do
-        case "$1" in
-            --size)    [[ $# -ge 2 ]] || die "--size needs a number"; size="$2"; shift 2 ;;
-            --out-dir) [[ $# -ge 2 ]] || die "--out-dir needs a directory"; out="$2"; shift 2 ;;
-            --start)   [[ $# -ge 2 ]] || die "--start needs a number"; start="$2"; shift 2 ;;
+    # "$@" here = everything typed after "sjob batches". $1 is always the next
+    # unread word; a flag's value (if it has one) is $2, right after it.
+    while (($#)); do                     # $# = words still unread
+        case "$1" in                     # $1 = the next word to check
+            --size)    [[ $# -ge 2 ]] || die "--size needs a number"; size="$2"; shift 2 ;;        # $2 = the number after --size
+            --out-dir) [[ $# -ge 2 ]] || die "--out-dir needs a directory"; out="$2"; shift 2 ;;    # $2 = the directory after --out-dir
+            --start)   [[ $# -ge 2 ]] || die "--start needs a number"; start="$2"; shift 2 ;;       # $2 = the number after --start
             --force)   force=1; shift ;;
             -h|--help) batches_usage; return 0 ;;
             -*)        batches_usage; die "unknown option: $1" ;;
-            *)         [[ -z $list ]] || die "only one LIST file allowed"; list="$1"; shift ;;
+            *)         [[ -z $list ]] || die "only one LIST file allowed"; list="$1"; shift ;;      # $1 here is the plain LIST filename, not a flag
         esac
     done
     [[ -n $list && -f $list ]] || { batches_usage; die "LIST file required"; }
@@ -36,7 +38,7 @@ cmd_batches() {
             shopt -s nullglob
             max=0
             for f in "$out"/batch_*.txt; do
-                n=$(basename "$f" .txt); n="${n#batch_}"; n=$((10#${n:-0}))
+                n=$(basename "$f" .txt); n="${n#batch_}"; n=$((10#${n:-0}))   # 10#... forces base 10, so "0010" isn't read as octal
                 ((n > max)) && max=$n
             done
             echo $((max + 1))
@@ -54,6 +56,10 @@ cmd_batches() {
         validate_src "$line"
         seen=$((seen + 1))
         srcs+=("$line")
+    # Note: inside the awk '...' program below, $0 is awk's OWN variable for
+    # "the whole current line" -- unrelated to bash's $0/$1/etc. above. awk
+    # has its own, separate set of these; s[$0]++ is a seen-before counter per
+    # unique line, keeping only the first occurrence of each.
     done < <(sed -e 's/\r$//' -e 's#/$##' "$list" | awk '!s[$0]++')
     dups=$((total - seen))
     ((${#srcs[@]})) || die "no source directories in $list"
