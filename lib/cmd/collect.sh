@@ -12,8 +12,14 @@
 collect_usage() {
     cat >&2 <<'EOF'
 Usage: sjob collect (--batch FILE ... | --all) [--apply]
-  --apply      really archive and delete (default: dry run, changes nothing)
-  --verbose    (global -v) list every non-DONE case during a dry run
+       sjob collect (--batch FILE ... | --all) --make-retry
+  --apply        really archive and delete (default: dry run, changes nothing)
+  --make-retry   pool the FAILED cases of the selected (already collected)
+                 batches into new batch_NNNN_retry.txt file(s), sized like
+                 the first selected batch, and clear each case's stale
+                 .jobid so it can actually be resubmitted. A manual, separate
+                 step -- never run as part of --apply.
+  --verbose      (global -v) list every non-DONE case during a dry run
 Settings: SUCCESS_FILES DELETE_GLOBS FAIL_PATTERNS RESULTS_DIR STATUS_DIR
           FAILURES_DIR MIN_AGE_MIN NPROC ... (see etc/sjob.conf.example)
 EOF
@@ -339,13 +345,118 @@ collect_run_batches() {
     return "$rc"
 }
 
+# collect_make_retry FILE...  -- pool the FAILED cases of already-collected
+# batches and re-chunk them into new batch_NNNN<suffix>.txt files, sized like
+# the FIRST FILE given (not tied to which original batch each case came
+# from). Also clears each failed case's stale .jobid (and the farm backend's
+# .queued marker) so the new files can actually be resubmitted -- otherwise
+# the backend would see the old marker and just skip them again.
+collect_make_retry() {
+    local -a bfs=("$@")   # "$@" = the batch files selected via --batch/--all, in selection order
+    ((${#bfs[@]})) || die "no batches selected"
+    require_var DEST_ROOT
+
+    local bf name failf gen max_gen=0
+    for bf in "${bfs[@]}"; do
+        name=$(batch_name "$bf")
+        failf="$FAILURES_DIR/$name.tsv"
+        [[ -f $failf ]] || die "[$name] no failures file yet ($failf) -- run 'sjob collect --apply' on it first"
+        # A plain batch_NNNN has no suffix (generation 0); "_retry" is
+        # generation 1, "_retry2" is generation 2, and so on. New files get
+        # the highest generation among the selected batches, plus one.
+        if [[ $name =~ _retry([0-9]*)$ ]]; then gen="${BASH_REMATCH[1]:-1}"; else gen=0; fi
+        ((gen > max_gen)) && max_gen=$gen
+    done
+    local out_gen=$((max_gen + 1)) suffix="_retry"
+    ((out_gen > 1)) && suffix="_retry${out_gen}"
+
+    local size
+    size=$(batch_cases "${bfs[0]}" | wc -l)   # chunk size = the case count of the FIRST selected batch
+    ((size > 0)) || die "${bfs[0]} has no cases"
+
+    mkdir -p "$BATCH_DIR" || die "cannot create $BATCH_DIR"
+
+    local tmp; tmp=$(mktemp -d "${TMPDIR:-/tmp}/sjob-retry.XXXXXX") || die "mktemp failed"
+    local pool="$tmp/pool.tsv"; : >"$pool"
+    local src dest rel dir n=0
+
+    for bf in "${bfs[@]}"; do
+        name=$(batch_name "$bf")
+        failf="$FAILURES_DIR/$name.tsv"
+        # "<rel>\t<src>\t<dest>" for every case in this batch, so it can be
+        # joined against failf's FAILED rels right below.
+        : >"$tmp/cases.tsv"
+        while IFS=$'\t' read -r src dest; do
+            rel=$(dest_rel "$dest")
+            printf '%s\t%s\t%s\n' "$rel" "$src" "$dest" >>"$tmp/cases.tsv"
+        done < <(batch_cases "$bf")
+
+        # failf always has at least its header line, so (unlike sacct.tsv in
+        # collect_lookup_jobs) NR==FNR is safe here to tell these two files apart.
+        while IFS=$'\t' read -r rel src dest; do
+            printf '%s\t%s\n' "$src" "$dest" >>"$pool"
+            dir=$(dest_to_case_dir "$dest")
+            rm -f "$dir/.jobid"
+            if [[ $BACKEND == farm ]]; then
+                shopt -s nullglob
+                rm -f "$dir"/*.molden.input.queued
+                shopt -u nullglob
+            fi
+            n=$((n + 1))
+        done < <(awk -F'\t' '
+            NR==FNR { if (!/^#/ && $2=="FAILED") want[$1]=1; next }
+            ($1 in want) { print }
+        ' "$failf" "$tmp/cases.tsv")
+    done
+
+    if ((n == 0)); then
+        rm -rf "$tmp"
+        info "no FAILED cases in the selected batch(es)"
+        return 0
+    fi
+
+    # Continue numbering after the highest existing batch_NNNN<suffix>.txt,
+    # the same way cmd_batches numbers plain batch_NNNN.txt files.
+    local start
+    start=$(
+        shopt -s nullglob
+        max=0
+        for f in "$BATCH_DIR"/batch_*"$suffix".txt; do
+            b=$(basename "$f" .txt); b="${b%$suffix}"; b="${b#batch_}"
+            m=$((10#${b:-0}))   # 10#... forces base 10, so "0010" isn't read as octal
+            ((m > max)) && max=$m
+        done
+        echo $((max + 1))
+    )
+
+    local i=0 num=$start file nfiles=0
+    while IFS= read -r line; do
+        if ((i % size == 0)); then
+            file=$(printf '%s/batch_%04d%s.txt' "$BATCH_DIR" "$num" "$suffix")
+            : >"$file"
+            num=$((num + 1)); nfiles=$((nfiles + 1))
+        fi
+        printf '%s\n' "$line" >>"$file"
+        i=$((i + 1))
+    done <"$pool"
+
+    rm -rf "$tmp"
+    info "pooled $n FAILED case(s) from ${#bfs[@]} batch(es) into $nfiles file(s) in $BATCH_DIR: batch_$(printf '%04d' "$start")${suffix}.txt .. batch_$(printf '%04d' $((num - 1)))${suffix}.txt (size $size)"
+    if [[ $BACKEND == farm ]]; then
+        info "  cleared .jobid and .molden.input.queued markers for those $n case(s)"
+    else
+        info "  cleared .jobid markers for those $n case(s)"
+    fi
+}
+
 cmd_collect() {
     COLLECT_APPLY=0
     SEL_FILES=(); SEL_ALL=0
-    local used
+    local used make_retry=0
     while (($#)); do                            # $# = args still unread
         case "$1" in                            # $1 = next arg to check
             --apply) COLLECT_APPLY=1; shift ;;
+            --make-retry) make_retry=1; shift ;;
             -h|--help) collect_usage; return 0 ;;
             *) sel_opt "$@"; used=$?             # "$@" = everything from $1 onward; sel_opt looks at $1 (and $2 for --batch) and reports how many it used
                ((used)) || { collect_usage; die "unknown option: $1"; }
@@ -353,6 +464,13 @@ cmd_collect() {
         esac
     done
     select_batches
+
+    if ((make_retry)); then
+        acquire_lock
+        collect_make_retry "${SEL_BATCHES[@]}"
+        return $?
+    fi
+
     collect_check_config
     if ((COLLECT_APPLY)); then acquire_lock; fi
     local rc=0
