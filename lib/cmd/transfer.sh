@@ -39,15 +39,28 @@ transfer_start() {
     [[ -s $listing ]] || { rm -f "$listing"; info "[$name] nothing to transfer"; return 0; }
 
     info "[$name] submitting Globus transfer..."
-    local task_id
+    local task_id errf
+    errf=$(mktemp "${TMPDIR:-/tmp}/sjob-transfer-err.XXXXXX") || die "mktemp failed"
     # --include/--exclude filters to just the *gbw* files; --jmespath/--format
-    # unix trims Globus's JSON reply down to the bare task id string.
+    # unix trims Globus's JSON reply down to the bare task id string. Globus's
+    # own error text (e.g. "no route to host", an expired login) goes to
+    # stderr, captured here so a failure says why instead of just "no task id".
     task_id=$(globus transfer "$SOURCE_ENDPOINT:" "$DEST_ENDPOINT:" \
                   --include "*gbw*" --exclude "*" --batch "$listing" \
-                  --label "sjob $name" --jmespath task_id --format unix)
+                  --label "sjob $name" --jmespath task_id --format unix 2>"$errf")
     local rc=$?
     rm -f "$listing"
-    ((rc == 0)) && [[ -n $task_id ]] || die "[$name] Globus returned no task id"
+    if ((rc != 0)) || [[ -z $task_id ]]; then
+        local errmsg
+        errmsg=$(<"$errf")
+        rm -f "$errf"
+        if [[ -n $errmsg ]]; then
+            die "[$name] Globus returned no task id: $errmsg"
+        else
+            die "[$name] Globus returned no task id (exit $rc, no stderr output)"
+        fi
+    fi
+    rm -f "$errf"
     printf '%s\n' "$task_id" >"$task_file"
     info "[$name] Globus task $task_id"
 }
