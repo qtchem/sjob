@@ -42,22 +42,26 @@ transfer_start() {
     local task_id errf
     errf=$(mktemp "${TMPDIR:-/tmp}/sjob-transfer-err.XXXXXX") || die "mktemp failed"
     # --include/--exclude filters to just the *gbw* files; --jmespath/--format
-    # unix trims Globus's JSON reply down to the bare task id string. Globus's
-    # own error text (e.g. "no route to host", an expired login) goes to
-    # stderr, captured here so a failure says why instead of just "no task id".
+    # unix trims Globus's JSON reply down to the bare task id string on
+    # success. On failure Globus doesn't always use stderr for its error text
+    # -- --format unix can print it on stdout instead -- so both streams are
+    # captured and shown; otherwise a stdout-only error would be silently
+    # thrown away along with the empty $task_id.
     task_id=$(globus transfer "$SOURCE_ENDPOINT:" "$DEST_ENDPOINT:" \
                   --include "*gbw*" --exclude "*" --batch "$listing" \
                   --label "sjob $name" --jmespath task_id --format unix 2>"$errf")
     local rc=$?
     rm -f "$listing"
     if ((rc != 0)) || [[ -z $task_id ]]; then
-        local errmsg
+        local errmsg detail=""
         errmsg=$(<"$errf")
         rm -f "$errf"
-        if [[ -n $errmsg ]]; then
-            die "[$name] Globus returned no task id: $errmsg"
+        [[ -n $errmsg ]] && detail+="stderr: $errmsg"
+        [[ -n $task_id ]] && detail+="${detail:+; }stdout: $task_id"
+        if [[ -n $detail ]]; then
+            die "[$name] Globus returned no task id (exit $rc): $detail"
         else
-            die "[$name] Globus returned no task id (exit $rc, no stderr output)"
+            die "[$name] Globus returned no task id (exit $rc, no output on stdout or stderr)"
         fi
     fi
     rm -f "$errf"
