@@ -3,31 +3,85 @@
 batches_usage() {
     cat >&2 <<'EOF'
 Usage: sjob batches LIST --size N [--out-dir DIR] [--start N] [--force]
-  LIST       file with one source directory per line (relative to the Globus
-             source endpoint; '#' comments and blank lines ignored)
-  --size N   cases per batch (required)
-  --out-dir  where to write batch_NNNN.txt (default: BATCH_DIR)
-  --start N  first batch number (default: continue after the highest existing)
-  --force    overwrite existing batch files
+       sjob batches --fix-dest (--batch FILE ... | --all)
+  LIST        file with one source directory per line (relative to the Globus
+              source endpoint; '#' comments and blank lines ignored)
+  --size N    cases per batch (required)
+  --out-dir   where to write batch_NNNN.txt (default: BATCH_DIR)
+  --start N   first batch number (default: continue after the highest existing)
+  --force     overwrite existing batch files
+  --fix-dest  add the missing "<DEST_ROOT>/<source>" second column, in place,
+              to any line of the selected batch file(s) that is still just a
+              bare source path. A line that already has a destination is left
+              exactly as it is.
 Each output line is "<source_dir> <DEST_ROOT>/<source_dir>".
 EOF
 }
 
+# batches_fix_dest FILE...  -- add "<source> <DEST_ROOT>/<source>" to any line
+# that is still just a bare source path; a line that already has a
+# destination (or is blank/a comment) is written back out unchanged.
+batches_fix_dest() {
+    local -a bfs=("$@")   # "$@" = the batch files selected via --batch/--all
+    ((${#bfs[@]})) || die "no batches selected"
+
+    local bf line src dest extra tmp fixed total_fixed=0
+    for bf in "${bfs[@]}"; do
+        tmp=$(mktemp "${TMPDIR:-/tmp}/sjob-fixdest.XXXXXX") || die "mktemp failed"
+        fixed=0
+        while IFS= read -r line || [[ -n $line ]]; do
+            line="${line%$'\r'}"
+            if [[ -z "${line//[[:space:]]/}" || $line == \#* ]]; then
+                printf '%s\n' "$line" >>"$tmp"   # blank or comment line -- keep as is
+                continue
+            fi
+            read -r src dest extra <<<"$line"
+            if [[ -n "${extra:-}" ]]; then
+                rm -f "$tmp"; die "[$(basename "$bf")] malformed line (more than 2 columns): $line"
+            elif [[ -n "${dest:-}" ]]; then
+                printf '%s\n' "$line" >>"$tmp"   # already has a destination -- leave it as is
+            else
+                src="${src%/}"
+                validate_src "$src"
+                printf '%s %s/%s\n' "$src" "$DEST_ROOT" "$src" >>"$tmp"
+                fixed=$((fixed + 1))
+            fi
+        done <"$bf"
+        mv -f "$tmp" "$bf" || die "could not update $bf"
+        ((fixed)) && info "[$(batch_name "$bf")] added the destination column to $fixed line(s)"
+        total_fixed=$((total_fixed + fixed))
+    done
+    info "fixed $total_fixed line(s) across ${#bfs[@]} batch file(s)"
+}
+
 cmd_batches() {
-    local list="" size="" out="$BATCH_DIR" start="" force=0
+    local list="" size="" out="$BATCH_DIR" start="" force=0 fixdest=0 used
+    SEL_FILES=(); SEL_ALL=0
     # "$@" here = everything typed after "sjob batches". $1 is always the next
     # unread word; a flag's value (if it has one) is $2, right after it.
     while (($#)); do                     # $# = words still unread
         case "$1" in                     # $1 = the next word to check
-            --size)    [[ $# -ge 2 ]] || die "--size needs a number"; size="$2"; shift 2 ;;        # $2 = the number after --size
-            --out-dir) [[ $# -ge 2 ]] || die "--out-dir needs a directory"; out="$2"; shift 2 ;;    # $2 = the directory after --out-dir
-            --start)   [[ $# -ge 2 ]] || die "--start needs a number"; start="$2"; shift 2 ;;       # $2 = the number after --start
-            --force)   force=1; shift ;;
-            -h|--help) batches_usage; return 0 ;;
-            -*)        batches_usage; die "unknown option: $1" ;;
-            *)         [[ -z $list ]] || die "only one LIST file allowed"; list="$1"; shift ;;      # $1 here is the plain LIST filename, not a flag
+            --size)     [[ $# -ge 2 ]] || die "--size needs a number"; size="$2"; shift 2 ;;        # $2 = the number after --size
+            --out-dir)  [[ $# -ge 2 ]] || die "--out-dir needs a directory"; out="$2"; shift 2 ;;    # $2 = the directory after --out-dir
+            --start)    [[ $# -ge 2 ]] || die "--start needs a number"; start="$2"; shift 2 ;;       # $2 = the number after --start
+            --force)    force=1; shift ;;
+            --fix-dest) fixdest=1; shift ;;
+            -h|--help)  batches_usage; return 0 ;;
+            -*)         sel_opt "$@"; used=$?        # "$@" = everything from $1 onward; sel_opt handles --batch/--all (only meaningful with --fix-dest) and reports how many args it used
+                        ((used)) || { batches_usage; die "unknown option: $1"; }
+                        shift "$used" ;;             # drop however many args sel_opt just consumed
+            *)          [[ -z $list ]] || die "only one LIST file allowed"; list="$1"; shift ;;      # $1 here is the plain LIST filename, not a flag
         esac
     done
+
+    if ((fixdest)); then
+        select_batches
+        require_var DEST_ROOT
+        acquire_lock
+        batches_fix_dest "${SEL_BATCHES[@]}"
+        return $?
+    fi
+
     [[ -n $list && -f $list ]] || { batches_usage; die "LIST file required"; }
     [[ $size =~ ^[1-9][0-9]*$ ]] || { batches_usage; die "--size must be a positive integer"; }
     require_var DEST_ROOT
