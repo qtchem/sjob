@@ -39,32 +39,42 @@ transfer_start() {
     [[ -s $listing ]] || { rm -f "$listing"; info "[$name] nothing to transfer"; return 0; }
 
     info "[$name] submitting Globus transfer..."
-    local task_id errf
-    errf=$(mktemp "${TMPDIR:-/tmp}/sjob-transfer-err.XXXXXX") || die "mktemp failed"
-    # --include/--exclude filters to just the *gbw* files; --jmespath/--format
-    # unix trims Globus's JSON reply down to the bare task id string on
-    # success. On failure Globus doesn't always use stderr for its error text
-    # -- --format unix can print it on stdout instead -- so both streams are
-    # captured and shown; otherwise a stdout-only error would be silently
-    # thrown away along with the empty $task_id.
-    task_id=$(globus transfer "$SOURCE_ENDPOINT:" "$DEST_ENDPOINT:" \
-                  --include "*gbw*" --exclude "*" --batch "$listing" \
-                  --label "sjob $name" --jmespath task_id --format unix 2>"$errf")
-    local rc=$?
-    rm -f "$listing"
-    if ((rc != 0)) || [[ -z $task_id ]]; then
-        local errmsg detail=""
-        errmsg=$(<"$errf")
-        rm -f "$errf"
+    local task_id errf rc errmsg detail attempt
+    # Globus's own API/endpoint occasionally hiccups for a few seconds (a 502,
+    # a login timeout) that a plain retry clears right up -- so a submission
+    # failure gets 3 tries, a short wait apart, before this gives up for real.
+    local -a backoff=(5 15)   # seconds to wait before attempt 2 and attempt 3
+    for attempt in 1 2 3; do
+        errf=$(mktemp "${TMPDIR:-/tmp}/sjob-transfer-err.XXXXXX") || die "mktemp failed"
+        # --include/--exclude filters to just the *gbw* files; --jmespath/--format
+        # unix trims Globus's JSON reply down to the bare task id string on
+        # success. On failure Globus doesn't always use stderr for its error text
+        # -- --format unix can print it on stdout instead -- so both streams are
+        # captured and shown; otherwise a stdout-only error would be silently
+        # thrown away along with the empty $task_id.
+        task_id=$(globus transfer "$SOURCE_ENDPOINT:" "$DEST_ENDPOINT:" \
+                      --include "*gbw*" --exclude "*" --batch "$listing" \
+                      --label "sjob $name" --jmespath task_id --format unix 2>"$errf")
+        rc=$?
+        ((rc == 0)) && [[ -n $task_id ]] && break
+
+        errmsg=$(<"$errf"); rm -f "$errf"
+        detail=""
         [[ -n $errmsg ]] && detail+="stderr: $errmsg"
         [[ -n $task_id ]] && detail+="${detail:+; }stdout: $task_id"
+        if ((attempt < 3)); then
+            warn "[$name] Globus transfer submission failed (attempt $attempt/3, exit $rc)${detail:+: $detail}; retrying in ${backoff[attempt - 1]}s"
+            sleep "${backoff[attempt - 1]}"
+        fi
+    done
+    rm -f "$listing"
+    if ((rc != 0)) || [[ -z $task_id ]]; then
         if [[ -n $detail ]]; then
             die "[$name] Globus returned no task id (exit $rc): $detail"
         else
             die "[$name] Globus returned no task id (exit $rc, no output on stdout or stderr)"
         fi
     fi
-    rm -f "$errf"
     printf '%s\n' "$task_id" >"$task_file"
     info "[$name] Globus task $task_id"
 }
