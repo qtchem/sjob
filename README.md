@@ -50,7 +50,8 @@ sjob report                          # summary of the results
 | `collect` | Looks at finished cases and sorts them into DONE and FAILED (see below). |
 | `report` | Summarises the results by state, failure reason and dataset. |
 | `run` | Runs the stages above over many batches. The next batch's transfer overlaps with the current batch's processing. Options: `--collect`, `--max-batches N`, `--dry-run`. |
-| `status` | Shows stage progress, DONE/FAILED counts and the current `squeue` length. |
+| `status` | Shows stage progress, DONE/FAILED counts and the current `squeue` length (or the worker queue with `BACKEND=local`). |
+| `worker` | Only for `BACKEND=local`. Runs queued cases on every core of the node it runs on (see "Whole-node clusters"). |
 
 Commands that work on batches take `--batch FILE` (repeatable) or `--all`. Run `sjob <command> --help` for the options of each command. `collect` is always a dry run unless you add `--apply`.
 
@@ -93,16 +94,47 @@ The settings you will touch most often:
 | `NPROC` | Cases processed at once. |
 | `MAX_QUEUED` | `run` waits while this many of your jobs are queued or running. |
 | `SPART_ARGS` | Extra arguments for `spart`. |
-| `BACKEND` | `sbatch` (default) or `farm`. |
+| `BACKEND` | `sbatch` (default), `farm` or `local` (whole-node workers, see below). |
 | `SUCCESS_FILES`, `DELETE_GLOBS`, `FAIL_PATTERNS` | What counts as success, what gets removed, and how failures are named. |
 
 ## Backends
 
 - **`sbatch`** (default): one Slurm job per case, from the script that `spart -j` writes.
+- **`local`** (`BACKEND=local`): no job per case; whole-node `sjob worker` jobs pull batches from a queue (see "Whole-node clusters").
 - **`farm`** (`BACKEND=farm`): one META-Farm wave per batch, with one `spart` line per case in `table.dat`.
   - `ENV_SETUP` must include `module load meta-farm`.
   - Each case gets `.jobid = farm:spf_wave_<batch>`, and its log goes to `slurm-farm.out`. `collect` waits while the wave is queued.
   - Slurm has no per-case state here, so failures are judged from the files and the log only. This is the main drawback of `farm`.
+
+## Whole-node clusters (`BACKEND=local`)
+
+Some clusters, such as Trillium, only give out whole nodes (192 cores). One Slurm job per case would waste almost all of each node, so with `BACKEND=local` there is no job per case:
+
+- `sjob submit` (and `sjob run`) only put a batch into a queue directory, `state/queue/`.
+- `sjob worker` runs inside a whole-node Slurm job. It takes batches from the queue and runs `spart` on every core, one case per core. As soon as a core is free it starts the next case.
+- You can start as many worker jobs as you like, at any time. They share the queue, and each batch is taken by exactly one of them.
+
+```bash
+# sjob.conf
+BACKEND=local
+LOCAL_WORKERS=190        # cases at once per node (leave a couple of cores for sjob run)
+
+sjob run --all --collect                     # orchestrator: transfer -> process -> queue (2 cores are plenty)
+sbatch /path/to/sjob/etc/sjob-worker.slurm   # one whole node; repeat for more nodes
+sjob status                                  # shows batches waiting / taken / workers alive
+```
+
+`etc/sjob-worker.slurm` is a template job script. It can also start the orchestrator in the same job (`SJOB_ORCHESTRATE=1`), and it queues the next worker job when this one stops with work left.
+
+Make the batch size a multiple of `LOCAL_WORKERS` (for example 190 cases per batch) so that a batch fills a node.
+
+**The 24-hour limit.** A worker stops starting new cases when less than `LOCAL_STOP_MARGIN_MIN` minutes of walltime are left (set it above your longest case), waits for the running ones, hands any untouched batch back to the queue and exits with status 3. On SIGTERM it stops the running cases at once and gives them back. Cases that were interrupted simply run again in the next worker.
+
+**If a worker dies without cleaning up** (a node failure, for example), its batch is put back in the queue by the next worker that notices, once the dead worker has been silent for `LOCAL_STALE_SEC` seconds. A case that has been started `LOCAL_MAX_ATTEMPTS` times without ever finishing is given up and shows up in `collect` as `node_fail`, so one bad case cannot take down every node forever.
+
+**Per case**, a worker writes `.started` (number of starts), `slurm-local.out` (the log) and `.exitcode` when `spart` ends. `collect` uses these: exit code 0 plus the `SUCCESS_FILES` is DONE, anything else is FAILED with the usual reasons (`LOCAL_CASE_TIMEOUT_MIN` gives `timeout`). A case that has no `.exitcode` yet counts as still running, so `collect` waits.
+
+`sjob worker` uses only bash features available in bash 3.2, but it is meant for the cluster: it needs GNU `stat`, `find` and (optionally) `timeout`.
 
 ## Where files go
 
@@ -111,7 +143,7 @@ Everything is relative to the directory you run `sjob` in:
 | Path | Contents |
 |---|---|
 | `batch_*.txt` | The batches. |
-| `state/` | Stage markers, the lock file and Globus task ids. |
+| `state/` | Stage markers, the lock file, Globus task ids and, with `BACKEND=local`, the worker queue (`state/queue/`). |
 | `results/` | One `.tar.zst` per collected batch. |
 | `status/` | DONE/FAILED records, read by `report`. |
 | `failures/` | One `.tsv` per batch listing the failed cases. |

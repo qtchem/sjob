@@ -29,8 +29,20 @@ module load StdEnv/2023 gcc/12.3 openmpi/4.1.5 orca/6.0.1
 
 # ---- spart / backend --------------------------------------------------------
 #SPART_ARGS="-s mbis avh-b -a 100:590"
-#BACKEND=sbatch             # sbatch | farm
+#BACKEND=sbatch             # sbatch | farm | local (see the LOCAL_* block below)
 #FARM_ROOT=metafarm; FARM_ACCOUNT=def-someone; FARM_NJOBS=7; FARM_MEM=8G; FARM_TIME=10:00:00
+
+# ---- BACKEND=local: whole-node `sjob worker` jobs instead of one job per case -
+# `submit` only queues the batch; each `sjob worker` (one per node) runs spart
+# on every core. Make the batch size a multiple of LOCAL_WORKERS.
+#LOCAL_WORKERS=190          # cases at once per node (default: cores; leave some for sjob run)
+#LOCAL_CLAIM_FREE=47        # free slots needed before a worker takes the next batch (default workers/4)
+#LOCAL_MAX_PENDING=4        # run/submit wait while this many batches sit unclaimed
+#LOCAL_STOP_MARGIN_MIN=30   # no new case starts when less walltime is left (> your longest case!)
+#LOCAL_STALE_SEC=600        # a silent worker is declared dead after this; its batch is re-queued
+#LOCAL_IDLE_MIN=30          # a worker leaves after this long with an empty queue
+#LOCAL_CASE_TIMEOUT_MIN=0   # per-case limit, 0 = none
+#LOCAL_MAX_ATTEMPTS=3       # starts per case; interrupted starts count (stops poison cases)
 
 # ---- collect: what is success, what is removed, how failures are named ------
 # A case is DONE when Slurm says COMPLETED and every SUCCESS_FILES pattern
@@ -38,7 +50,7 @@ module load StdEnv/2023 gcc/12.3 openmpi/4.1.5 orca/6.0.1
 #SUCCESS_FILES="data_denspart.json last_iteration_coeffs_*.npz"
 # Removed from DONE cases only, and only after the archive is verified.
 # Failed and still-running cases are never touched. No "/" in patterns.
-#DELETE_GLOBS="*.molden.input *part.sh slurm-*.out .jobid *.queued data_denspart.json last_iteration_coeffs_*.npz"
+#DELETE_GLOBS="*.molden.input *part.sh slurm-*.out .jobid .started .exitcode *.queued data_denspart.json last_iteration_coeffs_*.npz"
 #RMDIR_EMPTY=1
 # "extended-regex|reason", matched against the last 20 lines of slurm-*.out.
 #FAIL_PATTERNS=(

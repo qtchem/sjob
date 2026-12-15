@@ -71,6 +71,7 @@ queue_length() {
 
 wait_for_queue() {
     local n
+    if [[ ${BACKEND:-sbatch} == local ]]; then local_wait_for_queue; return; fi
     while true; do
         # A transient squeue failure must not be mistaken for "0 jobs".
         if ! n=$(queue_length); then

@@ -12,7 +12,7 @@ source "$SJOB_HOME/lib/core.sh"
 source "$SJOB_HOME/lib/config.sh"
 source "$SJOB_HOME/lib/batch.sh"
 
-COMMANDS="batches transfer process submit collect report run status"
+COMMANDS="batches transfer process submit collect report run status worker"
 
 usage() {
     cat >&2 <<EOF
@@ -29,6 +29,7 @@ Commands:
   report    summary of collected results (by state / reason / dataset)
   run       all stages end-to-end over many batches
   status    per-batch progress and queue length
+  worker    run queued cases on this node (BACKEND=local)
 
 Per-batch commands take --batch FILE (repeatable) or --all.
 See 'sjob <command> --help'. Settings: etc/sjob.conf.example.
@@ -87,6 +88,7 @@ done
 # shellcheck disable=SC1090
 source "$SJOB_HOME/lib/backend/sbatch.sh"
 source "$SJOB_HOME/lib/backend/farm.sh"
+source "$SJOB_HOME/lib/backend/local.sh"
 
 "cmd_$cmd" "$@"
 exit $?
