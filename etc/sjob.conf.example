@@ -47,3 +47,4 @@ module load StdEnv/2023 gcc/12.3 openmpi/4.1.5 orca/6.0.1
 #)
 #RESULTS_DIR=results; STATUS_DIR=status; FAILURES_DIR=failures
 #ZSTD_LEVEL=10; MIN_AGE_MIN=30; SACCT_SINCE=now-30days; SACCT_CHUNK=500
+#COLLECT_JOBS=1            # batches collected at once (--jobs N); NPROC and ZSTD_THREADS are shared among them

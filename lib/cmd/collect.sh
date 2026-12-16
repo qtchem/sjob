@@ -11,9 +11,12 @@
 
 collect_usage() {
     cat >&2 <<'EOF'
-Usage: sjob collect (--batch FILE ... | --all) [--apply]
+Usage: sjob collect (--batch FILE ... | --all) [--apply] [--jobs N]
        sjob collect (--batch FILE ... | --all) --make-retry
   --apply        really archive and delete (default: dry run, changes nothing)
+  --jobs N       collect N batches at the same time (default COLLECT_JOBS, 1).
+                 NPROC and ZSTD_THREADS are shared among them. Each running
+                 batch queries sacct, so keep N modest (4 to 8).
   --make-retry   pool the FAILED cases of the selected (already collected)
                  batches into new batch_NNNN_retry.txt file(s), sized like
                  the first selected batch, and clear each case's stale
@@ -21,7 +24,7 @@ Usage: sjob collect (--batch FILE ... | --all) [--apply]
                  step -- never run as part of --apply.
   --verbose      (global -v) list every non-DONE case during a dry run
 Settings: SUCCESS_FILES DELETE_GLOBS FAIL_PATTERNS RESULTS_DIR STATUS_DIR
-          FAILURES_DIR MIN_AGE_MIN NPROC ... (see etc/sjob.conf.example)
+          FAILURES_DIR MIN_AGE_MIN NPROC COLLECT_JOBS ... (see etc/sjob.conf.example)
 EOF
 }
 
@@ -138,8 +141,9 @@ collect_classify_cases() {
 
 # $1 archive, $2 file of DONE rels, $3 optional expected entry count
 collect_verify_archive() {
-    local arch="$1" done_list="$2" expect="${3:-}" listing="$COLLECT_TMP/archive.lst"   # $1/$2/$3 captured into named variables right away; the rest of this function uses those names, not $1/$2/$3 directly
-    zstd -tq "$arch" || return 1                              # the .zst compression itself isn't corrupt
+    local arch="$1" done_list="$2" expect="${3:-}" listing   # $1/$2/$3 captured into named variables right away; the rest of this function uses those names, not $1/$2/$3 directly
+    listing=$(mktemp "$COLLECT_TMP/archive.XXXXXX") || return 1   # one per call: batches may run in parallel
+    zstd -tq "$arch" || { rm -f "$listing"; return 1; }                              # the .zst compression itself isn't corrupt
     zstd -dcq "$arch" | tar -tf - >"$listing" || return 1      # and the tar inside it lists cleanly
     if [[ -n $expect && $(wc -l <"$listing") -ne $expect ]]; then
         info "  archive has $(wc -l <"$listing") entries, expected $expect"
@@ -150,21 +154,29 @@ collect_verify_archive() {
 }
 
 collect_cleanup_done_cases() {
-    local rel dir pat f g nfiles=0 ndirs=0
+    local rel dir pat g nfiles=0 ndirs=0 list dirs
     local -a pats
     read -r -a pats <<<"$DELETE_GLOBS"
+    list=$(mktemp "$COLLECT_TMP/cleanup.XXXXXX") || return 1    # files to delete, NUL-separated
+    dirs=$(mktemp "$COLLECT_TMP/cleandirs.XXXXXX") || return 1  # case dirs, one per line
     while IFS= read -r rel; do
         dir="$CASE_ROOT/$rel"
         [[ -d $dir ]] || continue
         for pat in "${pats[@]}"; do
-            while IFS= read -r -d '' f; do
-                rm -f -- "$f" && nfiles=$((nfiles + 1))
-            done < <(cd "$dir" && shopt -s nullglob && for g in $pat; do
-                         [[ -f $g || -L $g ]] && printf '%s\0' "$dir/$g"
-                     done)
+            (cd "$dir" && shopt -s nullglob && for g in $pat; do
+                 if [[ -f $g || -L $g ]]; then printf '%s\0' "$dir/$g"; fi
+             done) >>"$list"
         done
-        if [[ ${RMDIR_EMPTY:-1} == 1 ]] && rmdir "$dir" 2>/dev/null; then ndirs=$((ndirs + 1)); fi
+        printf '%s\n' "$dir" >>"$dirs"
     done <"$1"   # $1 = path to the file listing DONE cases, one "rel" path per line
+    nfiles=$(tr -cd '\0' <"$list" | wc -c | tr -d ' ')
+    xargs -0 -r rm -f -- <"$list"      # one rm per few thousand files, not one per file
+    if [[ ${RMDIR_EMPTY:-1} == 1 ]]; then
+        while IFS= read -r dir; do
+            if rmdir "$dir" 2>/dev/null; then ndirs=$((ndirs + 1)); fi
+        done <"$dirs"
+    fi
+    rm -f "$list" "$dirs"
     info "  cleanup: removed $nfiles files, $ndirs empty case dirs"
 }
 
@@ -240,7 +252,8 @@ collect_process_batch() {
     for rel in "${rels[@]}"; do
         jid="-"
         if [[ -r $CASE_ROOT/$rel/.jobid ]]; then
-            jid=$(tr -d '[:space:]' <"$CASE_ROOT/$rel/.jobid"); [[ -n $jid ]] || jid="-"
+            jid=""; IFS= read -r jid <"$CASE_ROOT/$rel/.jobid" || true
+            jid="${jid//[[:space:]]/}"; [[ -n $jid ]] || jid="-"
         fi
         printf '%s\t%s\n' "$rel" "$jid" >>"$tmp/jobs.tsv"
     done
@@ -336,11 +349,60 @@ collect_check_config() {
     done
 }
 
-# collect_run_batches FILE...  -- uses COLLECT_APPLY; the caller holds the lock.
+# collect_run_parallel N FILE...  -- run collect_process_batch for up to N
+# batches at a time (background subshells). Each batch writes its messages to
+# its own log, which is printed in one piece when the batch ends, so lines from
+# different batches never mix. Returns 1 if any batch failed.
+# NPROC and ZSTD_THREADS are split among the N batches.
+collect_run_parallel() {
+    local n="$1"; shift
+    local inner=$(((NPROC + n - 1) / n)) zt="$ZSTD_THREADS"
+    ((inner >= 1)) || inner=1
+    if [[ $zt =~ ^[0-9]+$ ]]; then
+        if ((zt == 0)); then zt=$inner; elif ((zt > 1)); then zt=$(((zt + n - 1) / n)); fi   # 0 = "all cores" for zstd
+    fi
+    local -a pids=() logs=()
+    local bf name i=0 total=0 left=0 running r rc=0
+    trap 'kill $(jobs -rp) 2>/dev/null; wait; rm -rf "$COLLECT_TMP"; exit 130' INT TERM
+
+    collect_reap() {   # print the log of every finished batch (uses the caller's variables)
+        local k
+        running=" $(jobs -rp | tr '\n' ' ') "
+        for ((k = 0; k < total; k++)); do
+            [[ -n ${pids[$k]} && $running != *" ${pids[$k]} "* ]] || continue
+            wait "${pids[$k]}"; r=$?
+            cat "${logs[$k]}" >&2
+            ((r == 0)) || rc=1
+            pids[$k]=""; left=$((left - 1))
+        done
+    }
+
+    for bf; do
+        while :; do
+            collect_reap
+            (($(jobs -rp | wc -l) < n)) && break
+            sleep 0.3
+        done
+        name=$(batch_name "$bf")
+        logs[$total]="$COLLECT_TMP/$name.log"
+        ( NPROC=$inner; ZSTD_THREADS=$zt; collect_process_batch "$bf" ) >"${logs[$total]}" 2>&1 &
+        pids[$total]=$!; total=$((total + 1)); left=$((left + 1))
+    done
+    while ((left > 0)); do collect_reap; sleep 0.3; done
+    trap - INT TERM
+    return "$rc"
+}
+
+# collect_run_batches FILE...  -- uses COLLECT_APPLY and COLLECT_JOBS; the caller holds the lock.
 collect_run_batches() {
-    local rc=0 bf
+    local rc=0 bf jobs_n="${COLLECT_JOBS:-1}"
+    [[ $jobs_n =~ ^[1-9][0-9]*$ ]] || jobs_n=1
     COLLECT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/sjob.XXXXXX") || die "cannot create temp dir"
-    for bf; do collect_process_batch "$bf" || rc=1; done   # "for bf;" is short for "for bf in "$@";" -- one batch file per loop turn
+    if (($# <= 1 || jobs_n <= 1)); then
+        for bf; do collect_process_batch "$bf" || rc=1; done   # "for bf;" is short for "for bf in "$@";" -- one batch file per loop turn
+    else
+        collect_run_parallel "$jobs_n" "$@" || rc=1
+    fi
     rm -rf "$COLLECT_TMP"
     return "$rc"
 }
@@ -457,6 +519,7 @@ cmd_collect() {
         case "$1" in                            # $1 = next arg to check
             --apply) COLLECT_APPLY=1; shift ;;
             --make-retry) make_retry=1; shift ;;
+            --jobs) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--jobs needs a positive number"; COLLECT_JOBS="$2"; shift 2 ;;
             -h|--help) collect_usage; return 0 ;;
             *) sel_opt "$@"; used=$?             # "$@" = everything from $1 onward; sel_opt looks at $1 (and $2 for --batch) and reports how many it used
                ((used)) || { collect_usage; die "unknown option: $1"; }

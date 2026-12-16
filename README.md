@@ -34,6 +34,7 @@ sjob run --all --collect             # transfer -> process -> submit, then colle
 sjob status                          # progress per batch, plus the queue length
 sjob collect --all                   # dry run: shows what would be archived
 sjob collect --all --apply           # do it for real
+sjob collect --all --apply --jobs 4  # collect four batches at a time
 sjob report                          # summary of the results
 ```
 
@@ -67,6 +68,8 @@ What happens to each group:
 
 - DONE cases are packed into `results/<batch>.tar.zst`. The files in `DELETE_GLOBS` are removed afterwards.
 - FAILED cases are listed in `failures/<batch>.tsv`. They are left exactly as they are, and nothing is retried.
+
+`--jobs N` (or `COLLECT_JOBS` in the config) collects N batches at the same time. `NPROC` and `ZSTD_THREADS` are split among them, and the messages of each batch are printed together when it ends. Each running batch asks `sacct` about its jobs, so keep N modest. The default is 1, which behaves as before. Run it inside a small Slurm job rather than on a login node.
 
 The archive is written to a temporary file and tested first (`zstd -t`, entry count, every DONE case present). Only then is it moved into place, and only then is anything deleted. If `collect` crashes after that point, the next run just finishes the cleanup.
 
