@@ -150,9 +150,16 @@ cmd_worker() {
     require_cmd spart
     local_queue_init
 
+    if [[ $BACKEND != local ]]; then
+        warn "BACKEND is '$BACKEND', not 'local': 'sjob submit' and 'sjob run' will not queue anything for a worker (set BACKEND=local in the config)"
+    fi
+    if [[ -z ${SLURM_JOB_ID:-} ]]; then
+        warn "not inside a Slurm job: this would run $workers cases at once on THIS machine (a login node?). Use --workers N to choose."
+    fi
+
     W_ID="${SLURM_JOB_ID:-nojob}-${HOSTNAME%%.*}-$$"
     W_HB="$LOCAL_Q/workers/$W_ID"
-    W_CLAIMS=(); W_INHAND=(); W_IH_I=0; W_CUR=""; W_STOP=""; W_LEFT=0
+    W_CLAIMS=(); W_INHAND=(); W_IH_I=0; W_CUR=""; W_STOP=""; W_LEFT=0; local ever=0
     touch "$W_HB" || die "cannot create $W_HB"
     trap 'W_STOP=term' TERM INT
 
@@ -185,7 +192,7 @@ cmd_worker() {
             W_IH_I=${#W_INHAND[@]}
         fi
         if ((W_IH_I >= ${#W_INHAND[@]} && free >= claim_free)); then
-            if worker_claim_next; then idle_since=0; fi
+            if worker_claim_next; then idle_since=0; ever=1; fi
         fi
         while ((free > 0 && W_IH_I < ${#W_INHAND[@]})); do
             line="${W_INHAND[$W_IH_I]}"; W_IH_I=$((W_IH_I + 1))
@@ -201,7 +208,10 @@ cmd_worker() {
             last_msg=$now
         fi
         if ((busy == 0 && W_IH_I >= ${#W_INHAND[@]})); then      # nothing to do right now
-            if ((once)); then break; fi
+            if ((once)); then
+                if ((!ever)); then info "[worker $W_ID] nothing to do: $LOCAL_Q/pending has no batches. Queue them with 'sjob submit' or 'sjob run' (BACKEND=local) from this directory."; fi
+                break
+            fi
             if ((idle_since == 0)); then idle_since=$now; fi
             if ((now - idle_since >= LOCAL_IDLE_MIN * 60)); then
                 info "[worker $W_ID] queue empty for $LOCAL_IDLE_MIN minutes, leaving"; break
