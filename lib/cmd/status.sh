@@ -3,12 +3,12 @@
 cmd_status() {
     SEL_FILES=(); SEL_ALL=1
     local used bf name n d f t p s c
-    while (($#)); do
-        case "$1" in
+    while (($#)); do                            # $# = args still unread
+        case "$1" in                            # $1 = next arg to check
             -h|--help) echo "Usage: sjob status [--batch FILE ...]   (default: all batches)" >&2; return 0 ;;
-            *) SEL_ALL=0; sel_opt "$@"; used=$?
+            *) SEL_ALL=0; sel_opt "$@"; used=$?   # "$@" = everything from $1 onward; sel_opt handles --batch here (--all isn't needed: it's already the default) and reports how many args it used
                ((used)) || die "unknown option: $1"
-               shift "$used" ;;
+               shift "$used" ;;                  # drop however many args sel_opt just consumed
         esac
     done
     if ((SEL_ALL)); then
@@ -29,6 +29,7 @@ cmd_status() {
         stage_done "$name" collected   && c="$mark"
         d="-"; f="-"
         if [[ -f $STATUS_DIR/$name.tsv ]]; then
+            # $2 below is awk's own column 2 of each status line, not a bash argument (see lib/cmd/collect.sh).
             d=$(awk -F'\t' '!/^#/ && $2=="DONE"' "$STATUS_DIR/$name.tsv" | wc -l)
             f=$(awk -F'\t' '!/^#/ && $2=="FAILED"' "$STATUS_DIR/$name.tsv" | wc -l)
             tot_done=$((tot_done + d)); tot_fail=$((tot_fail + f))

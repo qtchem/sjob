@@ -12,8 +12,14 @@
 collect_usage() {
     cat >&2 <<'EOF'
 Usage: sjob collect (--batch FILE ... | --all) [--apply]
-  --apply      really archive and delete (default: dry run, changes nothing)
-  --verbose    (global -v) list every non-DONE case during a dry run
+       sjob collect (--batch FILE ... | --all) --make-retry
+  --apply        really archive and delete (default: dry run, changes nothing)
+  --make-retry   pool the FAILED cases of the selected (already collected)
+                 batches into new batch_NNNN_retry.txt file(s), sized like
+                 the first selected batch, and clear each case's stale
+                 .jobid so it can actually be resubmitted. A manual, separate
+                 step -- never run as part of --apply.
+  --verbose      (global -v) list every non-DONE case during a dry run
 Settings: SUCCESS_FILES DELETE_GLOBS FAIL_PATTERNS RESULTS_DIR STATUS_DIR
           FAILURES_DIR MIN_AGE_MIN NPROC ... (see etc/sjob.conf.example)
 EOF
@@ -27,7 +33,7 @@ EOF
 # Exit 0 only if every pattern matched a non-empty regular file.
 collect_success_files_of() {
     (
-        cd "$1" 2>/dev/null || exit 2
+        cd "$1" 2>/dev/null || exit 2   # $1 = the one case directory this call is checking
         shopt -s nullglob
         read -r -a pats <<<"$SUCCESS_FILES"
         ok=1
@@ -45,7 +51,7 @@ collect_success_files_of() {
 # Seconds since the newest file in the dir changed (huge if there is none).
 collect_newest_age_sec() {
     local newest
-    newest=$(find "$1" -maxdepth 1 -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1)
+    newest=$(find "$1" -maxdepth 1 -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1)   # $1 = the directory to check
     [[ -n $newest ]] || { echo 999999999; return; }
     echo $(($(date +%s) - ${newest%.*}))
 }
@@ -55,7 +61,7 @@ collect_match_reason() {
     local entry pat reason
     for entry in "${FAIL_PATTERNS[@]}"; do
         pat="${entry%|*}"; reason="${entry##*|}"
-        if grep -Eq -- "$pat" <<<"$1"; then printf '%s' "$reason"; return 0; fi
+        if grep -Eq -- "$pat" <<<"$1"; then printf '%s' "$reason"; return 0; fi   # $1 = the block of log text being searched
     done
     return 1
 }
@@ -66,7 +72,7 @@ collect_match_reason() {
 #   rel  state  reason  slurm_state  exit  elapsed  maxrss  last_error_line
 collect_classify_case() {
     local rel jobid sstate sexit selapsed smaxrss
-    IFS=$'\t' read -r rel jobid sstate sexit selapsed smaxrss <<<"$1"
+    IFS=$'\t' read -r rel jobid sstate sexit selapsed smaxrss <<<"$1"   # $1 = one whole tab-separated input line, split into the 6 names above
     local dir="$CASE_ROOT/$rel" state reason="-" err="-" log_file="" tail_txt="" sc
 
     collect_emit() {
@@ -77,8 +83,11 @@ collect_classify_case() {
     if [[ ! -d $dir ]]; then state=ACTIVE; reason=dir_missing; collect_emit; return; fi
 
     log_file=$(find "$dir" -maxdepth 1 -name 'slurm-*.out' -printf '%T@ %p\n' 2>/dev/null \
-               | sort -n | tail -n 1 | cut -d' ' -f2-)
+               | sort -n | tail -n 1 | cut -d' ' -f2-)   # newest slurm-*.out, if more than one exists
 
+    # These Slurm states are all "finished, one way or another" -- fall through
+    # to the success/failure check below. Anything else (PENDING, RUNNING, or
+    # no Slurm record at all) is handled inside this case instead.
     case "$sstate" in
         COMPLETED|FAILED|TIMEOUT|OUT_OF_MEMORY|CANCELLED|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE) : ;;
         -)  # Slurm knows nothing about it: judge by the files
@@ -95,7 +104,7 @@ collect_classify_case() {
         *)  state=ACTIVE; reason="slurm_$sstate"; collect_emit; return ;;   # PENDING, RUNNING, ...
     esac
 
-    sc=0; collect_success_files_of "$dir" >/dev/null || sc=$?
+    sc=0; collect_success_files_of "$dir" >/dev/null || sc=$?   # sc=0 only if every SUCCESS_FILES pattern was found
     if [[ $sstate == "-" || $sstate == COMPLETED ]] && ((sc == 0)); then
         state=DONE; collect_emit; return
     fi
@@ -122,7 +131,7 @@ collect_classify_case() {
 # Worker entry: arguments are classification input lines.
 collect_classify_cases() {
     local line
-    for line; do collect_classify_case "$line"; done
+    for line; do collect_classify_case "$line"; done   # "for line;" is short for "for line in "$@";" -- one argument (one input line) per loop turn
 }
 
 # --------------------------------------------------------------------------
@@ -131,9 +140,9 @@ collect_classify_cases() {
 
 # $1 archive, $2 file of DONE rels, $3 optional expected entry count
 collect_verify_archive() {
-    local arch="$1" done_list="$2" expect="${3:-}" listing="$COLLECT_TMP/archive.lst"
-    zstd -tq "$arch" || return 1
-    zstd -dcq "$arch" | tar -tf - >"$listing" || return 1
+    local arch="$1" done_list="$2" expect="${3:-}" listing="$COLLECT_TMP/archive.lst"   # $1/$2/$3 captured into named variables right away; the rest of this function uses those names, not $1/$2/$3 directly
+    zstd -tq "$arch" || return 1                              # the .zst compression itself isn't corrupt
+    zstd -dcq "$arch" | tar -tf - >"$listing" || return 1      # and the tar inside it lists cleanly
     if [[ -n $expect && $(wc -l <"$listing") -ne $expect ]]; then
         info "  archive has $(wc -l <"$listing") entries, expected $expect"
         return 1
@@ -157,7 +166,7 @@ collect_cleanup_done_cases() {
                      done)
         done
         if [[ ${RMDIR_EMPTY:-1} == 1 ]] && rmdir "$dir" 2>/dev/null; then ndirs=$((ndirs + 1)); fi
-    done <"$1"
+    done <"$1"   # $1 = path to the file listing DONE cases, one "rel" path per line
     info "  cleanup: removed $nfiles files, $ndirs empty case dirs"
 }
 
@@ -165,8 +174,14 @@ collect_cleanup_done_cases() {
 # (jobs.tsv: rel<TAB>jobid). Real Slurm job ids go through sacct in chunks;
 # "farm:<jobname>" ids (META-Farm waves) are looked up once per name in squeue;
 # "local:<case>" ids (BACKEND=local) are read from the case's .exitcode/.started.
+#
+# Note on the awk '...' scripts below: inside those quoted programs, $1, $2,
+# $3... are AWK's OWN field variables -- "column 1 of the current input line",
+# "column 2", and so on. They have nothing to do with this function's own
+# $1/$2 (its bash arguments); awk is a separate little language here, with
+# its own, unrelated set of $N variables.
 collect_lookup_jobs() {
-    local jobs="$1" out="$2" ids name rel jid rc st
+    local jobs="$1" out="$2" ids name rel jid rc st   # $1 = path to jobs.tsv (rel<TAB>jobid), $2 = path to write sacct.tsv to
     : >"$out"
     while IFS=$'\t' read -r rel jid; do
         if [[ -r $CASE_ROOT/$rel/.exitcode ]]; then
@@ -187,6 +202,10 @@ collect_lookup_jobs() {
     done < <(awk -F'\t' '$2 ~ /^local:/' "$jobs")
     if command -v sacct >/dev/null && awk -F'\t' '$2!="-" && $2 !~ /^(farm|local):/' "$jobs" | grep -q .; then
         while IFS= read -r ids; do
+            # sacct prints one line per real Slurm job, plus a second ".batch"
+            # line per job (which is where MaxRSS actually shows up). split($1, a, ".")
+            # splits awk's column 1 ("12345" or "12345.batch") on the dot, so
+            # a[1] is always the plain job id, used as the lookup key below.
             sacct -n -P -S "$SACCT_SINCE" -j "$ids" -o JobID,State,ExitCode,Elapsed,MaxRSS 2>/dev/null \
             | awk -F'|' -v OFS='\t' '
                 { split($1, a, ".")
@@ -208,7 +227,7 @@ collect_lookup_jobs() {
 }
 
 collect_process_batch() {
-    local bf="$1" name tmp statusf failf arch p rel nrel jid
+    local bf="$1" name tmp statusf failf arch p rel nrel jid   # $1 = batch file path
     name=$(batch_name "$bf")
     statusf="$STATUS_DIR/$name.tsv"
     failf="$FAILURES_DIR/$name.tsv"
@@ -247,8 +266,13 @@ collect_process_batch() {
     done
     collect_lookup_jobs "$tmp/jobs.tsv" "$tmp/sacct.tsv"
 
+    # This awk program reads sacct.tsv first (building a lookup table keyed
+    # by job id), then jobs.tsv (printing one combined line per case). It
+    # checks FILENAME instead of the usual "NR==FNR" trick, because if
+    # sacct.tsv happens to be completely empty, NR==FNR would wrongly also be
+    # true on jobs.tsv's very first line, mixing the two files up.
     awk -F'\t' -v OFS='\t' '
-        FILENAME == ARGV[1] { s[$1] = $2 OFS $3 OFS $4 OFS $5; next }   # not NR==FNR: sacct.tsv may be empty
+        FILENAME == ARGV[1] { s[$1] = $2 OFS $3 OFS $4 OFS $5; next }
         { if ($2 in s) print $1, $2, s[$2]; else print $1, $2, "-", "-", "-", "-" }
     ' "$tmp/sacct.tsv" "$tmp/jobs.tsv" >"$tmp/cases.tsv"
 
@@ -336,25 +360,137 @@ collect_check_config() {
 collect_run_batches() {
     local rc=0 bf
     COLLECT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/sjob.XXXXXX") || die "cannot create temp dir"
-    for bf; do collect_process_batch "$bf" || rc=1; done
+    for bf; do collect_process_batch "$bf" || rc=1; done   # "for bf;" is short for "for bf in "$@";" -- one batch file per loop turn
     rm -rf "$COLLECT_TMP"
     return "$rc"
+}
+
+# collect_make_retry FILE...  -- pool the FAILED cases of already-collected
+# batches and re-chunk them into new batch_NNNN<suffix>.txt files, sized like
+# the FIRST FILE given (not tied to which original batch each case came
+# from). Also clears each failed case's stale .jobid (and the farm backend's
+# .queued marker) so the new files can actually be resubmitted -- otherwise
+# the backend would see the old marker and just skip them again.
+collect_make_retry() {
+    local -a bfs=("$@")   # "$@" = the batch files selected via --batch/--all, in selection order
+    ((${#bfs[@]})) || die "no batches selected"
+    require_var DEST_ROOT
+
+    local bf name failf gen max_gen=0
+    for bf in "${bfs[@]}"; do
+        name=$(batch_name "$bf")
+        failf="$FAILURES_DIR/$name.tsv"
+        [[ -f $failf ]] || die "[$name] no failures file yet ($failf) -- run 'sjob collect --apply' on it first"
+        # A plain batch_NNNN has no suffix (generation 0); "_retry" is
+        # generation 1, "_retry2" is generation 2, and so on. New files get
+        # the highest generation among the selected batches, plus one.
+        if [[ $name =~ _retry([0-9]*)$ ]]; then gen="${BASH_REMATCH[1]:-1}"; else gen=0; fi
+        ((gen > max_gen)) && max_gen=$gen
+    done
+    local out_gen=$((max_gen + 1)) suffix="_retry"
+    ((out_gen > 1)) && suffix="_retry${out_gen}"
+
+    local size
+    size=$(batch_cases "${bfs[0]}" | wc -l)   # chunk size = the case count of the FIRST selected batch
+    ((size > 0)) || die "${bfs[0]} has no cases"
+
+    mkdir -p "$BATCH_DIR" || die "cannot create $BATCH_DIR"
+
+    local tmp; tmp=$(mktemp -d "${TMPDIR:-/tmp}/sjob-retry.XXXXXX") || die "mktemp failed"
+    local pool="$tmp/pool.tsv"; : >"$pool"
+    local src dest rel dir n=0
+
+    for bf in "${bfs[@]}"; do
+        name=$(batch_name "$bf")
+        failf="$FAILURES_DIR/$name.tsv"
+        # "<rel>\t<src>\t<dest>" for every case in this batch, so it can be
+        # joined against failf's FAILED rels right below.
+        : >"$tmp/cases.tsv"
+        while IFS=$'\t' read -r src dest; do
+            rel=$(dest_rel "$dest")
+            printf '%s\t%s\t%s\n' "$rel" "$src" "$dest" >>"$tmp/cases.tsv"
+        done < <(batch_cases "$bf")
+
+        # failf always has at least its header line, so (unlike sacct.tsv in
+        # collect_lookup_jobs) NR==FNR is safe here to tell these two files apart.
+        while IFS=$'\t' read -r rel src dest; do
+            printf '%s\t%s\n' "$src" "$dest" >>"$pool"
+            dir=$(dest_to_case_dir "$dest")
+            rm -f "$dir/.jobid"
+            if [[ $BACKEND == farm ]]; then
+                shopt -s nullglob
+                rm -f "$dir"/*.molden.input.queued
+                shopt -u nullglob
+            fi
+            n=$((n + 1))
+        done < <(awk -F'\t' '
+            NR==FNR { if (!/^#/ && $2=="FAILED") want[$1]=1; next }
+            ($1 in want) { print }
+        ' "$failf" "$tmp/cases.tsv")
+    done
+
+    if ((n == 0)); then
+        rm -rf "$tmp"
+        info "no FAILED cases in the selected batch(es)"
+        return 0
+    fi
+
+    # Continue numbering after the highest existing batch_NNNN<suffix>.txt,
+    # the same way cmd_batches numbers plain batch_NNNN.txt files.
+    local start
+    start=$(
+        shopt -s nullglob
+        max=0
+        for f in "$BATCH_DIR"/batch_*"$suffix".txt; do
+            b=$(basename "$f" .txt); b="${b%$suffix}"; b="${b#batch_}"
+            m=$((10#${b:-0}))   # 10#... forces base 10, so "0010" isn't read as octal
+            ((m > max)) && max=$m
+        done
+        echo $((max + 1))
+    )
+
+    local i=0 num=$start file nfiles=0
+    while IFS= read -r line; do
+        if ((i % size == 0)); then
+            file=$(printf '%s/batch_%04d%s.txt' "$BATCH_DIR" "$num" "$suffix")
+            : >"$file"
+            num=$((num + 1)); nfiles=$((nfiles + 1))
+        fi
+        printf '%s\n' "$line" >>"$file"
+        i=$((i + 1))
+    done <"$pool"
+
+    rm -rf "$tmp"
+    info "pooled $n FAILED case(s) from ${#bfs[@]} batch(es) into $nfiles file(s) in $BATCH_DIR: batch_$(printf '%04d' "$start")${suffix}.txt .. batch_$(printf '%04d' $((num - 1)))${suffix}.txt (size $size)"
+    if [[ $BACKEND == farm ]]; then
+        info "  cleared .jobid and .molden.input.queued markers for those $n case(s)"
+    else
+        info "  cleared .jobid markers for those $n case(s)"
+    fi
 }
 
 cmd_collect() {
     COLLECT_APPLY=0
     SEL_FILES=(); SEL_ALL=0
-    local used
-    while (($#)); do
-        case "$1" in
+    local used make_retry=0
+    while (($#)); do                            # $# = args still unread
+        case "$1" in                            # $1 = next arg to check
             --apply) COLLECT_APPLY=1; shift ;;
+            --make-retry) make_retry=1; shift ;;
             -h|--help) collect_usage; return 0 ;;
-            *) sel_opt "$@"; used=$?
+            *) sel_opt "$@"; used=$?             # "$@" = everything from $1 onward; sel_opt looks at $1 (and $2 for --batch) and reports how many it used
                ((used)) || { collect_usage; die "unknown option: $1"; }
-               shift "$used" ;;
+               shift "$used" ;;                  # drop however many args sel_opt just consumed (1 for --all, 2 for --batch FILE)
         esac
     done
     select_batches
+
+    if ((make_retry)); then
+        acquire_lock
+        collect_make_retry "${SEL_BATCHES[@]}"
+        return $?
+    fi
+
     collect_check_config
     if ((COLLECT_APPLY)); then acquire_lock; fi
     local rc=0

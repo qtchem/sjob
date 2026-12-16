@@ -21,7 +21,7 @@ backend_farm_prepare() {
 # backend_farm_wave_dir BATCH_FILE -> creates the wave once, prints its dir
 backend_farm_wave_dir() {
     local wave_name wave_dir f last env_file
-    wave_name="wave_$(batch_name "$1")"
+    wave_name="wave_$(batch_name "$1")"   # $1 = BATCH_FILE, as named in the header comment above
     wave_dir="$FARM_ROOT/$wave_name"
     if [[ ! -d $wave_dir ]]; then
         info "  creating META-Farm wave $wave_name"
@@ -58,13 +58,15 @@ backend_farm_wave_dir() {
 
 # $1 batch file, $2 list of "<case dir>\t<molden basename>"
 backend_farm_submit_batch() {
-    local bf="$1" list="$2" wave_dir wave_name dir molden ncases njobs
+    local bf="$1" list="$2" wave_dir wave_name dir molden ncases njobs   # $1 = batch file, $2 = case list, both from the header comment above
     wave_name="wave_$(batch_name "$bf")"
     wave_dir=$(backend_farm_wave_dir "$bf") || return 1
 
     if [[ ! -f $wave_dir/.submitted ]]; then
         while IFS=$'\t' read -r dir molden; do
             [[ -e $dir/$molden.queued ]] && continue        # queued by an earlier run
+            # One line here = one task a metajob will run; this is META-Farm's
+            # own job table, not a Slurm script like the sbatch backend writes.
             printf 'cd %q && spart part %q %s > slurm-farm.out 2>&1\n' \
                 "$dir" "$molden" "$SPART_ARGS" >>"$wave_dir/table.dat"
             : >"$dir/$molden.queued"

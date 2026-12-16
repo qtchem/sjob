@@ -16,7 +16,7 @@ EOF
 # transfer_start BATCH_FILE -- idempotent: no-op if already transferred or a
 # usable task already exists. Prints nothing; the task id lands in the state dir.
 transfer_start() {
-    local bf="$1" name task_file listing src dest status
+    local bf="$1" name task_file listing src dest status   # $1 = BATCH_FILE, the batch file path named in the function's own header comment above
     name=$(batch_name "$bf")
     task_file="$STATE_DIR/$name/transfer_task"
     if stage_done "$name" transferred; then return 0; fi
@@ -34,25 +34,54 @@ transfer_start() {
     while IFS=$'\t' read -r src dest; do
         validate_src "$src"
         dest_rel "$dest" >/dev/null          # also checks it is inside DEST_ROOT
-        printf '%s %s --recursive\n' "$src" "$dest" >>"$listing"
+        printf '%s %s --recursive\n' "$src" "$dest" >>"$listing"   # --recursive per line, not as a --batch option
     done < <(batch_cases "$bf")
     [[ -s $listing ]] || { rm -f "$listing"; info "[$name] nothing to transfer"; return 0; }
 
     info "[$name] submitting Globus transfer..."
-    local task_id
-    task_id=$(globus transfer "$SOURCE_ENDPOINT:" "$DEST_ENDPOINT:" \
-                  --include "*gbw*" --exclude "*" --batch "$listing" \
-                  --label "sjob $name" --jmespath task_id --format unix)
-    local rc=$?
+    local task_id errf rc errmsg detail attempt
+    # Globus's own API/endpoint occasionally hiccups for a few seconds (a 502,
+    # a login timeout) that a plain retry clears right up -- so a submission
+    # failure gets 3 tries, a short wait apart, before this gives up for real.
+    local -a backoff=(5 15)   # seconds to wait before attempt 2 and attempt 3
+    for attempt in 1 2 3; do
+        errf=$(mktemp "${TMPDIR:-/tmp}/sjob-transfer-err.XXXXXX") || die "mktemp failed"
+        # --include/--exclude filters to just the *gbw* files; --jmespath/--format
+        # unix trims Globus's JSON reply down to the bare task id string on
+        # success. On failure Globus doesn't always use stderr for its error text
+        # -- --format unix can print it on stdout instead -- so both streams are
+        # captured and shown; otherwise a stdout-only error would be silently
+        # thrown away along with the empty $task_id.
+        task_id=$(globus transfer "$SOURCE_ENDPOINT:" "$DEST_ENDPOINT:" \
+                      --include "*gbw*" --exclude "*" --batch "$listing" \
+                      --label "sjob $name" --jmespath task_id --format unix 2>"$errf")
+        rc=$?
+        ((rc == 0)) && [[ -n $task_id ]] && break
+
+        errmsg=$(<"$errf"); rm -f "$errf"
+        detail=""
+        [[ -n $errmsg ]] && detail+="stderr: $errmsg"
+        [[ -n $task_id ]] && detail+="${detail:+; }stdout: $task_id"
+        if ((attempt < 3)); then
+            warn "[$name] Globus transfer submission failed (attempt $attempt/3, exit $rc)${detail:+: $detail}; retrying in ${backoff[attempt - 1]}s"
+            sleep "${backoff[attempt - 1]}"
+        fi
+    done
     rm -f "$listing"
-    ((rc == 0)) && [[ -n $task_id ]] || die "[$name] Globus returned no task id"
+    if ((rc != 0)) || [[ -z $task_id ]]; then
+        if [[ -n $detail ]]; then
+            die "[$name] Globus returned no task id (exit $rc): $detail"
+        else
+            die "[$name] Globus returned no task id (exit $rc, no output on stdout or stderr)"
+        fi
+    fi
     printf '%s\n' "$task_id" >"$task_file"
     info "[$name] Globus task $task_id"
 }
 
 # transfer_finish BATCH_FILE -- wait for the batch's task, verify, mark done.
 transfer_finish() {
-    local bf="$1" name task_file task_id status
+    local bf="$1" name task_file task_id status   # $1 = BATCH_FILE, same batch file path as transfer_start got
     name=$(batch_name "$bf")
     task_file="$STATE_DIR/$name/transfer_task"
     if stage_done "$name" transferred; then return 0; fi
@@ -73,13 +102,13 @@ transfer_finish() {
 cmd_transfer() {
     SEL_FILES=(); SEL_ALL=0
     local nowait=0 used bf
-    while (($#)); do
-        case "$1" in
+    while (($#)); do                            # $# = args still unread
+        case "$1" in                            # $1 = next arg to check
             --no-wait) nowait=1; shift ;;
             -h|--help) transfer_usage; return 0 ;;
-            *) sel_opt "$@"; used=$?
+            *) sel_opt "$@"; used=$?             # "$@" = everything from $1 onward; sel_opt handles --all/--batch and reports how many args it used
                ((used)) || { transfer_usage; die "unknown option: $1"; }
-               shift "$used" ;;
+               shift "$used" ;;                  # drop however many args sel_opt just consumed
         esac
     done
     select_batches
