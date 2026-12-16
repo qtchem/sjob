@@ -421,6 +421,9 @@ collect_make_retry() {
                 shopt -s nullglob
                 rm -f "$dir"/*.molden.input.queued
                 shopt -u nullglob
+            elif [[ $BACKEND == local ]]; then
+                # a worker skips any case that has .exitcode, and .started holds the attempt count
+                rm -f "$dir/.exitcode" "$dir/.started"
             fi
             n=$((n + 1))
         done < <(awk -F'\t' '
@@ -464,6 +467,8 @@ collect_make_retry() {
     info "pooled $n FAILED case(s) from ${#bfs[@]} batch(es) into $nfiles file(s) in $BATCH_DIR: batch_$(printf '%04d' "$start")${suffix}.txt .. batch_$(printf '%04d' $((num - 1)))${suffix}.txt (size $size)"
     if [[ $BACKEND == farm ]]; then
         info "  cleared .jobid and .molden.input.queued markers for those $n case(s)"
+    elif [[ $BACKEND == local ]]; then
+        info "  cleared .jobid, .exitcode and .started for those $n case(s)"
     else
         info "  cleared .jobid markers for those $n case(s)"
     fi

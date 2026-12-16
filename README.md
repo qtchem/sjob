@@ -68,6 +68,7 @@ What happens to each group:
 
 - DONE cases are packed into `results/<batch>.tar.zst`. The files in `DELETE_GLOBS` are removed afterwards.
 - FAILED cases are listed in `failures/<batch>.tsv`. They are left exactly as they are, and nothing is retried.
+- To run the failed cases again, use `sjob collect --batch FILE --make-retry` (a separate step, never part of `--apply`). It pools the FAILED cases of the selected, already collected batches into new `batch_NNNN_retry.txt` files and clears the markers that would make a backend skip them (for `BACKEND=local`: `.jobid`, `.exitcode`, `.started`). Then transfer, process and submit the new files as usual.
 
 The archive is written to a temporary file and tested first (`zstd -t`, entry count, every DONE case present). Only then is it moved into place, and only then is anything deleted. If `collect` crashes after that point, the next run just finishes the cleanup.
 
