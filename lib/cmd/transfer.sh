@@ -13,6 +13,11 @@ Needs SOURCE_ENDPOINT, DEST_ENDPOINT, DEST_ROOT.
 EOF
 }
 
+# transfer_quote PATH -- PATH in single quotes, for one line of a Globus --batch file.
+transfer_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 # transfer_start BATCH_FILE -- idempotent: no-op if already transferred or a
 # usable task already exists. Prints nothing; the task id lands in the state dir.
 transfer_start() {
@@ -34,7 +39,9 @@ transfer_start() {
     while IFS=$'\t' read -r src dest; do
         validate_src "$src"
         dest_rel "$dest" >/dev/null          # also checks it is inside DEST_ROOT
-        printf '%s %s --recursive\n' "$src" "$dest" >>"$listing"   # --recursive per line, not as a --batch option
+        # Paths are single-quoted: the Globus CLI splits each line like a shell, so an
+        # unquoted '#' would start a comment and drop the rest of the line (the destination).
+        printf '%s %s --recursive\n' "$(transfer_quote "$src")" "$(transfer_quote "$dest")" >>"$listing"   # --recursive per line, not as a --batch option
     done < <(batch_cases "$bf")
     [[ -s $listing ]] || { rm -f "$listing"; info "[$name] nothing to transfer"; return 0; }
 
