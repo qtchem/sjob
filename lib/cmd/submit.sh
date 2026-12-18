@@ -2,9 +2,12 @@
 
 submit_usage() {
     cat >&2 <<'EOF'
-Usage: sjob submit (--batch FILE ... | --all) [--force] [--no-throttle]
-  --force        submit even if the batch is not marked as processed
-  --no-throttle  do not wait for the queue to drop below MAX_QUEUED
+Usage: sjob submit (--batch FILE ... | --all) [--force] [--no-limit]
+  --force     submit even if the batch is not marked as processed
+  --no-limit  Use it with BACKEND=local, where queueing means adding the batch
+              to state/queue and the queue only drains once a worker runs.
+              It queues all selected batches at once, instead of pausing
+              while the queue is full (MAX_QUEUED).
 Backend (BACKEND=sbatch|farm|local) decides how the jobs are submitted.
 EOF
 }
@@ -60,7 +63,7 @@ cmd_submit() {
     while (($#)); do                            # $# = args still unread
         case "$1" in                            # $1 = next arg to check
             --force) force=1; shift ;;
-            --no-throttle) throttle=0; shift ;;
+            --no-limit|--no-throttle) throttle=0; shift ;;   # --no-throttle: old name
             -h|--help) submit_usage; return 0 ;;
             *) sel_opt "$@"; used=$?             # "$@" = everything from $1 onward; sel_opt handles --all/--batch and reports how many args it used
                ((used)) || { submit_usage; die "unknown option: $1"; }

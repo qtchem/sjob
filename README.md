@@ -117,7 +117,7 @@ The settings you will touch most often:
 Some clusters, such as Trillium, only give out whole nodes (192 cores). One Slurm job per case would waste almost all of each node, so with `BACKEND=local` there is no job per case:
 
 - `sjob submit` (and `sjob run`) only put a batch into a queue directory, `state/queue/`.
-- `sjob worker` runs inside a whole-node Slurm job. It takes batches from the queue and runs `spart` on every core, one case per core. As soon as a core is free it starts the next case.
+- `sjob worker` runs inside a Slurm job (or on any machine). It takes batches from the queue and runs `spart` on every core it was given, one case per core. A whole node is the usual choice, but any number of cores works, and workers of different sizes can run side by side. As soon as a core is free it starts the next case.
 - You can start as many worker jobs as you like, at any time. They share the queue, and each batch is taken by exactly one of them.
 
 ```bash

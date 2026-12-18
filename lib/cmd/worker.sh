@@ -1,16 +1,17 @@
-# worker.sh -- `sjob worker`: run queued cases on every core of THIS node.
+# worker.sh -- `sjob worker`: run queued cases on the cores of THIS machine/allocation.
 # See lib/backend/local.sh for the queue layout.
 
 worker_usage() {
     cat >&2 <<'EOF'
 Usage: sjob worker [--workers N] [--once]
-  --workers N  cases to run at once (default LOCAL_WORKERS = cores of the node)
+  --workers N  cases to run at once (default LOCAL_WORKERS = the cores you were
+               given on this node: SLURM_CPUS_ON_NODE, else nproc)
   --once       leave as soon as the queue is empty and nothing is running
-               (default: wait up to LOCAL_IDLE_MIN minutes for new batches)
-Run it inside a whole-node Slurm job started in your work directory, as many
-at a time as you like: they all pull from the same queue. Exit status 3 means
-it stopped early (walltime nearly over, or SIGTERM) and work is left, so a
-wrapper script can queue the next job; 0 means nothing is left for it to do.
+               (default: wait up to LOCAL_IDLE_MIN minutes in case new batches are coming)
+Run it from your work directory, inside any allocation that has some cores: a
+whole node, part of a node, an interactive job, or a plain machine. You can
+start as many workers as you like, of any size. Workers started from the same
+directory share one queue (state/queue) and never take the same batch.
 Settings: LOCAL_WORKERS LOCAL_CLAIM_FREE LOCAL_STOP_MARGIN_MIN LOCAL_STALE_SEC
           LOCAL_IDLE_MIN LOCAL_CASE_TIMEOUT_MIN LOCAL_MAX_ATTEMPTS SPART_ARGS
 EOF
