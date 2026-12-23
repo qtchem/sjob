@@ -5,7 +5,7 @@ submit_usage() {
 Usage: sjob submit (--batch FILE ... | --all) [--force] [--no-throttle]
   --force        submit even if the batch is not marked as processed
   --no-throttle  do not wait for the queue to drop below MAX_QUEUED
-Backend (BACKEND=sbatch|farm) decides how the jobs are submitted.
+Backend (BACKEND=sbatch|farm|local) decides how the jobs are submitted.
 EOF
 }
 
@@ -50,7 +50,7 @@ submit_batch() {
 }
 
 submit_check_backend() {
-    declare -F "backend_${BACKEND}_prepare" >/dev/null || die "unknown BACKEND '$BACKEND' (use sbatch or farm)"
+    declare -F "backend_${BACKEND}_prepare" >/dev/null || die "unknown BACKEND '$BACKEND' (use sbatch, farm or local)"
     "backend_${BACKEND}_prepare"
 }
 

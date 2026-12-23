@@ -102,6 +102,8 @@ collect_classify_case() {
             if (($(collect_newest_age_sec "$dir") < MIN_AGE_MIN * 60)); then
                 state=ACTIVE; reason=recent_activity; collect_emit; return
             fi ;;
+        LOCAL_PENDING|LOCAL_RUNNING)       # BACKEND=local: queued / being run by a worker
+            state=ACTIVE; reason=$(tr 'A-Z' 'a-z' <<<"${sstate#LOCAL_}"); collect_emit; return ;;
         *)  state=ACTIVE; reason="slurm_$sstate"; collect_emit; return ;;   # PENDING, RUNNING, ...
     esac
 
@@ -182,7 +184,8 @@ collect_cleanup_done_cases() {
 
 # Sets sacct.tsv (jobid state exit elapsed maxrss) for the jobs listed in $1
 # (jobs.tsv: rel<TAB>jobid). Real Slurm job ids go through sacct in chunks;
-# "farm:<jobname>" ids (META-Farm waves) are looked up once per name in squeue.
+# "farm:<jobname>" ids (META-Farm waves) are looked up once per name in squeue;
+# "local:<case>" ids (BACKEND=local) are read from the case's .exitcode/.started.
 #
 # Note on the awk '...' scripts below: inside those quoted programs, $1, $2,
 # $3... are AWK's OWN field variables -- "column 1 of the current input line",
@@ -190,9 +193,27 @@ collect_cleanup_done_cases() {
 # $1/$2 (its bash arguments); awk is a separate little language here, with
 # its own, unrelated set of $N variables.
 collect_lookup_jobs() {
-    local jobs="$1" out="$2" ids name   # $1 = path to jobs.tsv (rel<TAB>jobid), $2 = path to write sacct.tsv to
+    local jobs="$1" out="$2" ids name rel jid rc st   # $1 = path to jobs.tsv (rel<TAB>jobid), $2 = path to write sacct.tsv to
     : >"$out"
-    if command -v sacct >/dev/null && awk -F'\t' '$2!="-" && $2 !~ /^farm:/' "$jobs" | grep -q .; then
+    while IFS=$'\t' read -r rel jid; do
+        if [[ -r $CASE_ROOT/$rel/.exitcode ]]; then
+            rc=""; IFS= read -r rc <"$CASE_ROOT/$rel/.exitcode" || true
+            rc="${rc//[[:space:]]/}"
+            case "$rc" in
+                0)           st=COMPLETED ;;
+                124)         st=TIMEOUT ;;
+                interrupted) st=NODE_FAIL; rc=- ;;
+                *)           st=FAILED ;;
+            esac
+            [[ $rc == - ]] || rc="$rc:0"
+            printf '%s\t%s\t%s\t-\t-\n' "$jid" "$st" "$rc" >>"$out"
+        elif [[ -e $CASE_ROOT/$rel/.started ]]; then
+            printf '%s\tLOCAL_RUNNING\t-\t-\t-\n' "$jid" >>"$out"
+        else
+            printf '%s\tLOCAL_PENDING\t-\t-\t-\n' "$jid" >>"$out"
+        fi
+    done < <(awk -F'\t' '$2 ~ /^local:/' "$jobs")
+    if command -v sacct >/dev/null && awk -F'\t' '$2!="-" && $2 !~ /^(farm|local):/' "$jobs" | grep -q .; then
         while IFS= read -r ids; do
             # sacct prints one line per real Slurm job, plus a second ".batch"
             # line per job (which is where MaxRSS actually shows up). split($1, a, ".")
@@ -205,7 +226,7 @@ collect_lookup_jobs() {
                   else if ($1 ~ /\.batch$/ && $5 != "") M[a[1]] = $5 }
                 END { for (i in S) print i, S[i], E[i], T[i], (M[i] == "" ? "-" : M[i]) }' \
             >>"$out" || true
-        done < <(awk -F'\t' -v n="$SACCT_CHUNK" '$2!="-" && $2 !~ /^farm:/ {
+        done < <(awk -F'\t' -v n="$SACCT_CHUNK" '$2!="-" && $2 !~ /^(farm|local):/ {
                     ids = ids (c++ % n ? "," : (ids == "" ? "" : "\n")) $2 }
                  END { print ids }' "$jobs" | grep .)
     fi
@@ -463,6 +484,9 @@ collect_make_retry() {
                 shopt -s nullglob
                 rm -f "$dir"/*.molden.input.queued
                 shopt -u nullglob
+            elif [[ $BACKEND == local ]]; then
+                # a worker skips any case that has .exitcode, and .started holds the attempt count
+                rm -f "$dir/.exitcode" "$dir/.started"
             fi
             n=$((n + 1))
         done < <(awk -F'\t' '
@@ -506,6 +530,8 @@ collect_make_retry() {
     info "pooled $n FAILED case(s) from ${#bfs[@]} batch(es) into $nfiles file(s) in $BATCH_DIR: batch_$(printf '%04d' "$start")${suffix}.txt .. batch_$(printf '%04d' $((num - 1)))${suffix}.txt (size $size)"
     if [[ $BACKEND == farm ]]; then
         info "  cleared .jobid and .molden.input.queued markers for those $n case(s)"
+    elif [[ $BACKEND == local ]]; then
+        info "  cleared .jobid, .exitcode and .started for those $n case(s)"
     else
         info "  cleared .jobid markers for those $n case(s)"
     fi

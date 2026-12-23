@@ -38,7 +38,13 @@ cmd_status() {
         printf '%-14s %7s  %-5s %-5s %-5s %-5s  %7s %7s\n' "$name" "$n" "$t" "$p" "$s" "$c" "$d" "$f"
     done
     printf '%-14s %7s  %-5s %-5s %-5s %-5s  %7s %7s\n' TOTAL "$tot_cases" "" "" "" "" "$tot_done" "$tot_fail"
-    if command -v squeue >/dev/null 2>&1; then
+    if [[ $BACKEND == local && -d $STATE_DIR/queue ]]; then
+        local qp qc qw
+        qp=$(find "$STATE_DIR/queue/pending" -maxdepth 1 -name '*.list' | wc -l)
+        qc=$(find "$STATE_DIR/queue/claimed" -maxdepth 1 -name '*.list' | wc -l)
+        qw=$(find "$STATE_DIR/queue/workers" -maxdepth 1 -type f -mmin -$(((LOCAL_STALE_SEC + 59) / 60)) | wc -l)
+        printf '\nlocal queue: %s batch(es) waiting, %s taken, %s worker(s) alive\n' "$qp" "$qc" "$qw"
+    elif command -v squeue >/dev/null 2>&1; then
         local q
         if q=$(queue_length); then printf '\nqueue: %s of my jobs queued/running (MAX_QUEUED=%s)\n' "$q" "$MAX_QUEUED"; fi
     fi
